@@ -604,7 +604,17 @@ export function createFire(): FireController {
     function update(dT: number, camera: PerspectiveCamera) {
         updateLight(dT)
 
-        particleEffect?.update(dT)
+        // update() throws if the simulation worker can't run (no module
+        // Workers/WebAssembly, or the worker failed). The fire is decorative:
+        // drop the particles and keep the rest of the scene going.
+        try {
+            particleEffect?.update(dT)
+        } catch (error) {
+            console.error('Campfire particles disabled:', error)
+            particleEffect?.removeFromParent()
+            particleEffect?.dispose()
+            particleEffect = null
+        }
 
         if (particleEffect && !particleShadowFlagsApplied) {
             particleEffect.traverse((obj) => {

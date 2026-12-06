@@ -162,17 +162,64 @@ export function initAmbientScene(canvas: HTMLCanvasElement): () => void {
     // something once that effect exists, so wait for it. Until then the loop
     // simply doesn't render — the transparent canvas over the page's #191919
     // backdrop looks identical to the scene's own clear color.
+    //
+    // three-particles simulates in a Web Worker and keeps one step in flight:
+    // update() calls made while a step is running only add their dT to the
+    // next one. A synchronous loop of updates would therefore collapse into a
+    // single 4 s step, so the warmup waits for each step's frame to come back
+    // before posting the next, keeping true WARMUP_STEP increments. It takes a
+    // few hundred worker round trips, well under a second.
     let warmupRemaining = WARMUP_SECONDS
     let warmedUp = false
-    const effectReady = (): boolean =>
-        fire.group.children.some((child) => child instanceof ParticleEffect)
+    let warmupStarted: Promise<void> | null = null
+    const findEffect = (): ParticleEffect | undefined =>
+        fire.group.children.find(
+            (child): child is ParticleEffect => child instanceof ParticleEffect,
+        )
+    const effectReady = (): boolean => findEffect() !== undefined
 
-    function warmup(): void {
-        while (warmupRemaining > 0) {
+    // Yields to the event loop (so worker messages are delivered) without
+    // setTimeout's 4 ms clamp.
+    const yieldChannel = new MessageChannel()
+    let resumeYield: (() => void) | null = null
+    yieldChannel.port1.onmessage = () => resumeYield?.()
+    const yieldToEventLoop = (): Promise<void> =>
+        new Promise((resolve) => {
+            resumeYield = resolve
+            yieldChannel.port2.postMessage(null)
+        })
+
+    // Max wait for one warmup frame before giving up on stepping precisely.
+    const WARMUP_FRAME_TIMEOUT_MS = 1000
+
+    async function runWarmup(effect: ParticleEffect): Promise<void> {
+        while (warmupRemaining > 0 && !disposed) {
+            const framesBefore = effect.simulationStats.frames
             fire.update(WARMUP_STEP, camera)
             warmupRemaining -= WARMUP_STEP
+            const deadline = performance.now() + WARMUP_FRAME_TIMEOUT_MS
+            // effect.parent: fire.update() drops the effect if it fails.
+            while (
+                effect.parent &&
+                effect.simulationStats.frames === framesBefore &&
+                performance.now() < deadline
+            ) {
+                await yieldToEventLoop()
+            }
+            if (!effect.parent) break
         }
         warmedUp = true
+    }
+
+    /** Starts the warmup once (the effect must exist); resolves when done. */
+    function warmup(): Promise<void> {
+        warmupStarted ??= runWarmup(findEffect()!).catch((error) => {
+            // The simulation worker failed; show the scene anyway (the next
+            // fire.update() drops the particles).
+            console.error('Campfire warmup failed:', error)
+            warmedUp = true
+        })
+        return warmupStarted
     }
 
     // --- Render loop --------------------------------------------------------
@@ -215,8 +262,8 @@ export function initAmbientScene(canvas: HTMLCanvasElement): () => void {
         rafId = requestAnimationFrame(frame)
 
         if (!warmedUp) {
-            if (!effectReady()) return
-            warmup()
+            if (effectReady()) void warmup()
+            return
         }
 
         // dT 0 on the first frame (the warmup already ran). Cap the simulation
@@ -278,8 +325,7 @@ export function initAmbientScene(canvas: HTMLCanvasElement): () => void {
                 rafId = requestAnimationFrame(renderStillWhenReady)
                 return
             }
-            warmup()
-            renderStill()
+            void warmup().then(renderStill)
         }
         window.addEventListener('resize', renderStill)
         renderStillWhenReady()
@@ -323,6 +369,7 @@ export function initAmbientScene(canvas: HTMLCanvasElement): () => void {
         groundTex?.dispose()
         groundNormalTex?.dispose()
         skybox.dispose()
+        yieldChannel.port1.close()
         renderer.dispose()
         renderer.forceContextLoss()
     }
